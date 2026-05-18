@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import argparse
-import re
-from collections import Counter
+import asyncio
+import hashlib
+import json
+import logging
+import random
+import uuid
+from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import httpx
 import uvicorn
@@ -16,63 +21,11 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 
-RE_CJK_TOKEN = re.compile(r"[\u4e00-\u9fff]{2,}")
-RE_EN_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_\-]{2,}")
-
-STOPWORDS_EN = {
-    "the",
-    "and",
-    "for",
-    "with",
-    "that",
-    "this",
-    "from",
-    "into",
-    "about",
-    "what",
-    "when",
-    "where",
-    "which",
-    "why",
-    "how",
-    "you",
-    "your",
-    "are",
-    "was",
-    "were",
-    "have",
-    "has",
-    "had",
-    "can",
-    "could",
-    "will",
-    "would",
-    "shall",
-    "should",
-    "please",
-}
-STOPWORDS_ZH = {
-    "\u8fd9\u4e2a",
-    "\u90a3\u4e2a",
-    "\u6211\u4eec",
-    "\u4f60\u4eec",
-    "\u4ed6\u4eec",
-    "\u5979\u4eec",
-    "\u4ee5\u53ca",
-    "\u56e0\u4e3a",
-    "\u6240\u4ee5",
-    "\u5982\u679c",
-    "\u7136\u540e",
-    "\u73b0\u5728",
-    "\u5df2\u7ecf",
-    "\u8fd8\u662f",
-    "\u600e\u4e48",
-    "\u4ec0\u4e48",
-    "\u53ef\u4ee5",
-    "\u9700\u8981",
-    "\u4e00\u4e2a",
-    "\u4e00\u4e9b",
-}
+logger = logging.getLogger("forwarder")
+if not logger.handlers:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
 
 
 class InstanceConfig(BaseModel):
@@ -82,118 +35,147 @@ class InstanceConfig(BaseModel):
     timeout_sec: float | None = None
 
 
-class ExperienceConfig(BaseModel):
-    top_k_keywords: int = 12
-    max_keywords_per_instance: int = 3000
-    decay_per_update: float = 0.995
-    success_reward: float = 1.0
-    fail_multiplier: float = 0.7
-    min_keep_score: float = 0.01
+class RoutingConfig(BaseModel):
+    route_strategy: Literal["random", "round_robin", "prefix_hash"] = "prefix_hash"
+    prefix_max_chars: int = 120
+    request_log_size: int = 2000
 
 
 class ForwarderConfig(BaseModel):
-    listen_host: str = "0.0.0.0"
+    listen_host: str = "127.0.0.1"
     listen_port: int = 8080
     request_timeout_sec: float = 120.0
     max_attempts_per_request: int = 3
-    experience: ExperienceConfig = Field(default_factory=ExperienceConfig)
+    routing: RoutingConfig = Field(default_factory=RoutingConfig)
     instances: list[InstanceConfig]
 
 
-@dataclass
-class InstanceRuntime:
-    cfg: InstanceConfig
-    successes: int = 0
-    failures: int = 0
-    keyword_scores: dict[str, float] = field(default_factory=dict)
+class RouteDecision(BaseModel):
+    strategy: Literal["random", "round_robin", "prefix_hash"]
+    prefix_key: str
+    backend_index: int
+    target_backend: str
 
 
-class ExperienceRouter:
+class PrefixRouter:
     def __init__(self, config: ForwarderConfig) -> None:
-        self.exp_cfg = config.experience
-        self.instance_order = [inst.name for inst in config.instances]
-        self.instances: dict[str, InstanceRuntime] = {
-            inst.name: InstanceRuntime(cfg=inst) for inst in config.instances
-        }
+        self.config = config
+        self.backends = list(config.instances)
+        self._rr_counter = 0
+        self._rr_lock = asyncio.Lock()
+        self.backend_successes: dict[str, int] = {b.name: 0 for b in self.backends}
+        self.backend_failures: dict[str, int] = {b.name: 0 for b in self.backends}
 
-    def extract_keywords(self, text: str) -> list[str]:
-        if not text:
-            return []
-        tokens: list[str] = []
-        for m in RE_CJK_TOKEN.finditer(text):
-            token = m.group(0).strip()
-            if token and token not in STOPWORDS_ZH:
-                tokens.append(token)
-        for m in RE_EN_TOKEN.finditer(text):
-            token = m.group(0).lower().strip()
-            if token and token not in STOPWORDS_EN:
-                tokens.append(token)
-        counter = Counter(tokens)
-        return [k for k, _ in counter.most_common(self.exp_cfg.top_k_keywords)]
+    def _normalize_prefix(self, text: str) -> str:
+        normalized = " ".join(text.split())
+        return normalized[: self.config.routing.prefix_max_chars]
 
-    def rank_instances(self, keywords: list[str]) -> list[InstanceRuntime]:
-        ordered_instances = [self.instances[name] for name in self.instance_order]
-        ranked = sorted(
-            ordered_instances,
-            key=lambda inst: self._experience_score(inst, keywords),
-            reverse=True,
+    def _extract_role_text(self, payload: dict[str, Any], role: str) -> str:
+        messages = payload.get("messages")
+        if not isinstance(messages, list):
+            return ""
+        texts: list[str] = []
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get("role") != role:
+                continue
+            text = extract_text_from_content(message.get("content"))
+            if text.strip():
+                texts.append(text.strip())
+        return "\n".join(texts).strip()
+
+    def extract_prefix_key(self, payload: dict[str, Any]) -> str:
+        routing_obj = payload.get("routing")
+        if isinstance(routing_obj, dict):
+            raw_prefix = routing_obj.get("prefix_key")
+            if isinstance(raw_prefix, str) and raw_prefix.strip():
+                return self._normalize_prefix(raw_prefix.strip())
+
+        # Fallback: system prompt -> user prompt -> prompt field
+        system_text = self._extract_role_text(payload, "system")
+        if system_text:
+            return self._normalize_prefix(system_text)
+
+        user_text = self._extract_role_text(payload, "user")
+        if user_text:
+            return self._normalize_prefix(user_text)
+
+        prompt = payload.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            return self._normalize_prefix(prompt.strip())
+        if isinstance(prompt, list):
+            joined = "\n".join(str(x) for x in prompt if isinstance(x, str)).strip()
+            if joined:
+                return self._normalize_prefix(joined)
+        return ""
+
+    def extract_strategy(
+        self, payload: dict[str, Any]
+    ) -> Literal["random", "round_robin", "prefix_hash"]:
+        routing_obj = payload.get("routing")
+        if isinstance(routing_obj, dict):
+            route_strategy = routing_obj.get("route_strategy")
+            if route_strategy in {"random", "round_robin", "prefix_hash"}:
+                return route_strategy
+        return self.config.routing.route_strategy
+
+    async def _select_backend_index(
+        self,
+        strategy: Literal["random", "round_robin", "prefix_hash"],
+        prefix_key: str,
+    ) -> int:
+        backend_count = len(self.backends)
+        if backend_count == 0:
+            raise ValueError("No backend instances configured")
+
+        if strategy == "random":
+            return random.randrange(backend_count)
+
+        if strategy == "round_robin":
+            async with self._rr_lock:
+                idx = self._rr_counter % backend_count
+                self._rr_counter += 1
+                return idx
+
+        hashed_input = prefix_key or "__empty_prefix__"
+        digest = hashlib.sha256(hashed_input.encode("utf-8")).digest()
+        hashed_value = int.from_bytes(digest[:8], byteorder="big", signed=False)
+        return hashed_value % backend_count
+
+    async def decide(self, payload: dict[str, Any]) -> RouteDecision:
+        strategy = self.extract_strategy(payload)
+        prefix_key = self.extract_prefix_key(payload)
+        backend_index = await self._select_backend_index(strategy, prefix_key)
+        return RouteDecision(
+            strategy=strategy,
+            prefix_key=prefix_key,
+            backend_index=backend_index,
+            target_backend=self.backends[backend_index].name,
         )
-        return ranked
 
-    def mark_success(self, name: str, keywords: list[str]) -> None:
-        inst = self.instances[name]
-        inst.successes += 1
-        self._update_keyword_scores(inst, keywords, is_success=True)
+    def mark_success(self, backend_name: str) -> None:
+        self.backend_successes[backend_name] = self.backend_successes.get(backend_name, 0) + 1
 
-    def mark_failure(self, name: str, keywords: list[str]) -> None:
-        inst = self.instances[name]
-        inst.failures += 1
-        self._update_keyword_scores(inst, keywords, is_success=False)
+    def mark_failure(self, backend_name: str) -> None:
+        self.backend_failures[backend_name] = self.backend_failures.get(backend_name, 0) + 1
 
     def stats(self) -> dict[str, Any]:
-        snapshot: dict[str, Any] = {}
-        for name in self.instance_order:
-            inst = self.instances[name]
-            top_keywords = sorted(
-                inst.keyword_scores.items(), key=lambda kv: kv[1], reverse=True
-            )[:10]
-            snapshot[name] = {
-                "successes": inst.successes,
-                "failures": inst.failures,
-                "top_keywords": top_keywords,
+        backends: dict[str, Any] = {}
+        for inst in self.backends:
+            backends[inst.name] = {
+                "successes": self.backend_successes.get(inst.name, 0),
+                "failures": self.backend_failures.get(inst.name, 0),
             }
-        return snapshot
+        return {
+            "route_strategy_default": self.config.routing.route_strategy,
+            "backend_count": len(self.backends),
+            "backends": backends,
+        }
 
-    def _update_keyword_scores(
-        self, inst: InstanceRuntime, keywords: list[str], is_success: bool
-    ) -> None:
-        if not keywords:
-            return
-        decay = self.exp_cfg.decay_per_update
-        for key in keywords:
-            old = inst.keyword_scores.get(key, 0.0)
-            if is_success:
-                new = old * decay + self.exp_cfg.success_reward
-            else:
-                new = old * self.exp_cfg.fail_multiplier
-            if new <= self.exp_cfg.min_keep_score:
-                inst.keyword_scores.pop(key, None)
-            else:
-                inst.keyword_scores[key] = new
-        self._trim_keywords(inst.keyword_scores)
 
-    def _trim_keywords(self, keyword_scores: dict[str, float]) -> None:
-        limit = self.exp_cfg.max_keywords_per_instance
-        if len(keyword_scores) <= limit:
-            return
-        to_remove = len(keyword_scores) - limit
-        for key, _ in sorted(keyword_scores.items(), key=lambda kv: kv[1])[:to_remove]:
-            keyword_scores.pop(key, None)
-
-    def _experience_score(self, inst: InstanceRuntime, keywords: list[str]) -> float:
-        if not keywords:
-            return 0.0
-        return sum(inst.keyword_scores.get(k, 0.0) for k in keywords) / len(keywords)
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def load_config(path: str) -> ForwarderConfig:
@@ -227,29 +209,6 @@ def extract_text_from_content(content: Any) -> str:
     return ""
 
 
-def extract_question_text(payload: dict[str, Any]) -> str:
-    messages = payload.get("messages")
-    if isinstance(messages, list):
-        user_texts: list[str] = []
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            if message.get("role") != "user":
-                continue
-            text = extract_text_from_content(message.get("content"))
-            if text.strip():
-                user_texts.append(text.strip())
-        if user_texts:
-            return user_texts[-1]
-
-    prompt = payload.get("prompt")
-    if isinstance(prompt, str):
-        return prompt.strip()
-    if isinstance(prompt, list):
-        return "\n".join(str(x) for x in prompt if isinstance(x, str))
-    return ""
-
-
 def build_upstream_headers(request: Request, api_key: str | None) -> dict[str, str]:
     hop_by_hop = {"host", "connection", "content-length"}
     headers = {
@@ -265,8 +224,29 @@ def is_retryable_status(status_code: int) -> bool:
     return status_code >= 500 or status_code in {408, 409, 425, 429, 499}
 
 
+def strip_routing(payload: dict[str, Any]) -> dict[str, Any]:
+    upstream_payload = dict(payload)
+    upstream_payload.pop("routing", None)
+    return upstream_payload
+
+
+def build_candidate_indices(
+    first_index: int, backend_count: int, max_attempts: int
+) -> list[int]:
+    if backend_count <= 0:
+        return []
+    attempts = max(1, min(max_attempts, backend_count))
+    return [((first_index + i) % backend_count) for i in range(attempts)]
+
+
+def append_request_log(app: FastAPI, entry: dict[str, Any]) -> None:
+    request_logs: deque[dict[str, Any]] = app.state.request_logs
+    request_logs.append(entry)
+    logger.info("request_log %s", json.dumps(entry, ensure_ascii=False))
+
+
 def create_app(config: ForwarderConfig) -> FastAPI:
-    router = ExperienceRouter(config)
+    router = PrefixRouter(config)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -275,12 +255,13 @@ def create_app(config: ForwarderConfig) -> FastAPI:
         )
         app.state.client = client
         app.state.router = router
+        app.state.request_logs = deque(maxlen=config.routing.request_log_size)
         try:
             yield
         finally:
             await client.aclose()
 
-    app = FastAPI(title="vLLM Minimal Experience Forwarder", lifespan=lifespan)
+    app = FastAPI(title="vLLM Prefix-Cache-Aware Forwarder", lifespan=lifespan)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -288,7 +269,27 @@ def create_app(config: ForwarderConfig) -> FastAPI:
 
     @app.get("/router/stats")
     async def router_stats() -> dict[str, Any]:
-        return app.state.router.stats()
+        return {
+            "router": app.state.router.stats(),
+            "request_logs_count": len(app.state.request_logs),
+        }
+
+    @app.post("/router/debug_route")
+    async def debug_route(request: Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        decision: RouteDecision = await app.state.router.decide(payload)
+        return decision.model_dump()
+
+    @app.get("/router/request_logs")
+    async def request_logs(limit: int = 50) -> dict[str, Any]:
+        logs = list(app.state.request_logs)
+        safe_limit = max(1, min(limit, len(logs), 200))
+        return {"count": len(logs), "logs": logs[-safe_limit:]}
 
     async def route_request(request: Request, upstream_path: str) -> Response:
         try:
@@ -298,36 +299,76 @@ def create_app(config: ForwarderConfig) -> FastAPI:
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="Request body must be a JSON object")
 
-        question_text = extract_question_text(payload)
-        keywords = app.state.router.extract_keywords(question_text)
-        ranked_instances: list[InstanceRuntime] = app.state.router.rank_instances(keywords)
-        if not ranked_instances:
+        router_obj: PrefixRouter = app.state.router
+        decision = await router_obj.decide(payload)
+        backend_count = len(router_obj.backends)
+        candidate_indices = build_candidate_indices(
+            decision.backend_index, backend_count, config.max_attempts_per_request
+        )
+        if not candidate_indices:
             raise HTTPException(status_code=503, detail="No available vLLM instances")
 
-        max_attempts = max(1, min(config.max_attempts_per_request, len(ranked_instances)))
-        candidates = ranked_instances[:max_attempts]
-        timeout = config.request_timeout_sec
-        stream_mode = bool(payload.get("stream", False))
-
-        if stream_mode:
-            return await handle_streaming_request(
-                app=app,
-                request=request,
-                payload=payload,
-                keywords=keywords,
-                candidates=candidates,
-                timeout=timeout,
-                upstream_path=upstream_path,
-            )
-        return await handle_non_stream_request(
-            app=app,
-            request=request,
-            payload=payload,
-            keywords=keywords,
-            candidates=candidates,
-            timeout=timeout,
-            upstream_path=upstream_path,
+        request_id = (
+            request.headers.get("x-request-id")
+            or request.headers.get("X-Request-Id")
+            or uuid.uuid4().hex
         )
+        start_time = now_iso()
+        stream_mode = bool(payload.get("stream", False))
+        timeout = config.request_timeout_sec
+        upstream_payload = strip_routing(payload)  # Must remove "routing" before forwarding.
+        final_backend_index: int | None = None
+        final_target_backend = ""
+        upstream_status: int | None = None
+        error_message: str | None = None
+
+        try:
+            if stream_mode:
+                response, final_backend_index, final_target_backend = (
+                    await handle_streaming_request(
+                        app=app,
+                        request=request,
+                        payload=upstream_payload,
+                        candidate_indices=candidate_indices,
+                        timeout=timeout,
+                        upstream_path=upstream_path,
+                    )
+                )
+                return response
+
+            response, final_backend_index, final_target_backend, upstream_status = (
+                await handle_non_stream_request(
+                    app=app,
+                    request=request,
+                    payload=upstream_payload,
+                    candidate_indices=candidate_indices,
+                    timeout=timeout,
+                    upstream_path=upstream_path,
+                )
+            )
+            return response
+        except Exception as exc:
+            error_message = str(exc)
+            raise
+        finally:
+            end_time = now_iso()
+            append_request_log(
+                app,
+                {
+                    "request_id": request_id,
+                    "strategy": decision.strategy,
+                    "prefix_key": decision.prefix_key,
+                    "backend_index": decision.backend_index,
+                    "target_backend": decision.target_backend,
+                    "final_backend_index": final_backend_index,
+                    "final_target_backend": final_target_backend,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "stream": stream_mode,
+                    "upstream_status": upstream_status,
+                    "error": error_message,
+                },
+            )
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
@@ -344,52 +385,82 @@ async def handle_non_stream_request(
     app: FastAPI,
     request: Request,
     payload: dict[str, Any],
-    keywords: list[str],
-    candidates: list[InstanceRuntime],
+    candidate_indices: list[int],
     timeout: float,
     upstream_path: str,
-) -> Response:
+) -> tuple[Response, int | None, str, int | None]:
     client: httpx.AsyncClient = app.state.client
-    router: ExperienceRouter = app.state.router
+    router: PrefixRouter = app.state.router
     last_error: tuple[int, str] | None = None
+    final_index: int | None = None
+    final_backend = ""
+    final_status: int | None = None
 
-    for inst in candidates:
+    for idx in candidate_indices:
+        inst = router.backends[idx]
+        final_index = idx
+        final_backend = inst.name
         try:
-            url = f"{inst.cfg.base_url.rstrip('/')}{upstream_path}"
-            headers = build_upstream_headers(request, inst.cfg.api_key)
+            url = f"{inst.base_url.rstrip('/')}{upstream_path}"
+            headers = build_upstream_headers(request, inst.api_key)
             response = await client.post(url, json=payload, headers=headers, timeout=timeout)
+            final_status = response.status_code
             if 200 <= response.status_code < 300:
-                router.mark_success(inst.cfg.name, keywords)
-                return Response(
-                    content=response.content,
-                    status_code=response.status_code,
-                    media_type=response.headers.get("content-type", "application/json"),
+                router.mark_success(inst.name)
+                return (
+                    Response(
+                        content=response.content,
+                        status_code=response.status_code,
+                        media_type=response.headers.get("content-type", "application/json"),
+                    ),
+                    final_index,
+                    final_backend,
+                    final_status,
                 )
 
-            router.mark_failure(inst.cfg.name, keywords)
+            router.mark_failure(inst.name)
             body = response.text[:1200]
             last_error = (response.status_code, body)
             if not is_retryable_status(response.status_code):
-                return Response(
-                    content=response.content,
-                    status_code=response.status_code,
-                    media_type=response.headers.get("content-type", "application/json"),
+                return (
+                    Response(
+                        content=response.content,
+                        status_code=response.status_code,
+                        media_type=response.headers.get("content-type", "application/json"),
+                    ),
+                    final_index,
+                    final_backend,
+                    final_status,
                 )
         except Exception as exc:
-            router.mark_failure(inst.cfg.name, keywords)
-            last_error = (503, f"Instance {inst.cfg.name} request failed: {exc}")
+            router.mark_failure(inst.name)
+            last_error = (503, f"Instance {inst.name} request failed: {exc}")
+            final_status = 503
 
     if last_error is not None:
         code, message = last_error
         if 400 <= code < 500:
-            return JSONResponse(status_code=code, content={"error": message})
-        return JSONResponse(
-            status_code=503,
-            content={"error": "All candidate instances failed", "detail": message},
+            return (
+                JSONResponse(status_code=code, content={"error": message}),
+                final_index,
+                final_backend,
+                code,
+            )
+        return (
+            JSONResponse(
+                status_code=503,
+                content={"error": "All candidate instances failed", "detail": message},
+            ),
+            final_index,
+            final_backend,
+            503,
         )
 
-    return JSONResponse(
-        status_code=503, content={"error": "All candidate instances failed"}
+    return (
+        JSONResponse(status_code=503, content={"error": "All candidate instances failed"}),
+        final_index,
+        final_backend,
+        503,
     )
 
 
@@ -397,26 +468,25 @@ async def handle_streaming_request(
     app: FastAPI,
     request: Request,
     payload: dict[str, Any],
-    keywords: list[str],
-    candidates: list[InstanceRuntime],
+    candidate_indices: list[int],
     timeout: float,
     upstream_path: str,
-) -> Response:
+) -> tuple[Response, int | None, str]:
     client: httpx.AsyncClient = app.state.client
-    router: ExperienceRouter = app.state.router
-    chosen: tuple[
-        InstanceRuntime,
-        Any,
-        httpx.Response,
-        str,
-    ] | None = None
+    router: PrefixRouter = app.state.router
+    chosen: tuple[int, str, Any, httpx.Response, str] | None = None
     last_error: str | None = None
+    final_index: int | None = None
+    final_backend = ""
 
-    for inst in candidates:
+    for idx in candidate_indices:
+        inst = router.backends[idx]
+        final_index = idx
+        final_backend = inst.name
         stream_ctx = client.stream(
             "POST",
-            f"{inst.cfg.base_url.rstrip('/')}{upstream_path}",
-            headers=build_upstream_headers(request, inst.cfg.api_key),
+            f"{inst.base_url.rstrip('/')}{upstream_path}",
+            headers=build_upstream_headers(request, inst.api_key),
             json=payload,
             timeout=timeout,
         )
@@ -425,37 +495,45 @@ async def handle_streaming_request(
             if not (200 <= upstream.status_code < 300):
                 raw_body = await upstream.aread()
                 body = raw_body.decode("utf-8", errors="ignore")[:1200]
-                router.mark_failure(inst.cfg.name, keywords)
+                router.mark_failure(inst.name)
                 await stream_ctx.__aexit__(None, None, None)
-                last_error = f"{inst.cfg.name} -> {upstream.status_code}: {body}"
+                last_error = f"{inst.name} -> {upstream.status_code}: {body}"
                 if not is_retryable_status(upstream.status_code):
-                    return Response(
-                        content=raw_body,
-                        status_code=upstream.status_code,
-                        media_type=upstream.headers.get(
-                            "content-type", "application/json"
+                    return (
+                        Response(
+                            content=raw_body,
+                            status_code=upstream.status_code,
+                            media_type=upstream.headers.get(
+                                "content-type", "application/json"
+                            ),
                         ),
+                        final_index,
+                        final_backend,
                     )
                 continue
 
             media_type = upstream.headers.get("content-type", "text/event-stream")
-            chosen = (inst, stream_ctx, upstream, media_type)
+            chosen = (idx, inst.name, stream_ctx, upstream, media_type)
             break
         except Exception as exc:
-            router.mark_failure(inst.cfg.name, keywords)
-            last_error = f"{inst.cfg.name} stream failed: {exc}"
+            router.mark_failure(inst.name)
+            last_error = f"{inst.name} stream failed: {exc}"
             try:
                 await stream_ctx.__aexit__(None, None, None)
             except Exception:
                 pass
 
     if chosen is None:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "All candidate instances failed", "detail": last_error},
+        return (
+            JSONResponse(
+                status_code=503,
+                content={"error": "All candidate instances failed", "detail": last_error},
+            ),
+            final_index,
+            final_backend,
         )
 
-    inst, stream_ctx, upstream, media_type = chosen
+    chosen_index, chosen_backend, stream_ctx, upstream, media_type = chosen
 
     async def stream_generator() -> AsyncIterator[bytes]:
         success = True
@@ -471,15 +549,19 @@ async def handle_streaming_request(
                 await stream_ctx.__aexit__(None, None, None)
             finally:
                 if success:
-                    router.mark_success(inst.cfg.name, keywords)
+                    router.mark_success(chosen_backend)
                 else:
-                    router.mark_failure(inst.cfg.name, keywords)
+                    router.mark_failure(chosen_backend)
 
-    return StreamingResponse(stream_generator(), media_type=media_type)
+    return (
+        StreamingResponse(stream_generator(), media_type=media_type),
+        chosen_index,
+        chosen_backend,
+    )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="vLLM minimal experience forwarder")
+    parser = argparse.ArgumentParser(description="vLLM prefix-cache-aware forwarder")
     parser.add_argument(
         "--config",
         type=str,
