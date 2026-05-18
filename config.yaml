@@ -1,0 +1,22 @@
+listen_host: "127.0.0.1"
+listen_port: 8080
+request_timeout_sec: 120
+max_attempts_per_request: 3
+
+experience:
+  top_k_keywords: 12
+  max_keywords_per_instance: 3000
+  decay_per_update: 0.995
+  success_reward: 1.0
+  fail_multiplier: 0.7
+  min_keep_score: 0.01
+
+instances:
+  - name: "vllm-a100-1"
+    base_url: "http://127.0.0.1:8001"
+    api_key: "EMPTY"
+    timeout_sec: 120
+  - name: "vllm-a100-2"
+    base_url: "http://127.0.0.1:8002"
+    api_key: "EMPTY"
+    timeout_sec: 120
