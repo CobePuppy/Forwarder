@@ -1,19 +1,23 @@
-listen_host: "127.0.0.1"
-listen_port: 8080
+# Copy this file to config.yaml before running the router.
+# The router listens on 9000; vLLM replicas listen on 8000 and 8001.
+listen_host: "0.0.0.0"
+listen_port: 9000
 request_timeout_sec: 120
-max_attempts_per_request: 3
+max_attempts_per_request: 2
 
 routing:
-  route_strategy: "prefix_hash" # random | round_robin | prefix_hash
-  prefix_max_chars: 120
-  request_log_size: 2000
+  # random | round_robin | prefix_hash
+  # prefix_hash is the proposed prefix-cache-aware routing strategy.
+  route_strategy: "prefix_hash"
+  prefix_max_chars: 2048
+  request_log_size: 5000
 
 instances:
-  - name: "vllm-a100-1"
-    base_url: "http://127.0.0.1:8001"
+  - name: "vllm-8000"
+    base_url: "http://127.0.0.1:8000"
     api_key: "EMPTY"
     timeout_sec: 120
-  - name: "vllm-a100-2"
-    base_url: "http://127.0.0.1:8002"
+  - name: "vllm-8001"
+    base_url: "http://127.0.0.1:8001"
     api_key: "EMPTY"
     timeout_sec: 120
