@@ -6,8 +6,9 @@ import hashlib
 import json
 import logging
 import random
+import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,12 +21,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
-
 logger = logging.getLogger("forwarder")
 if not logger.handlers:
     logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+
+RouteStrategy = Literal["random", "round_robin", "prefix_hash"]
 
 
 class InstanceConfig(BaseModel):
@@ -36,35 +39,50 @@ class InstanceConfig(BaseModel):
 
 
 class RoutingConfig(BaseModel):
-    route_strategy: Literal["random", "round_robin", "prefix_hash"] = "prefix_hash"
-    prefix_max_chars: int = 120
+    route_strategy: RouteStrategy = "prefix_hash"
+    prefix_max_chars: int = 2048
     request_log_size: int = 2000
 
 
 class ForwarderConfig(BaseModel):
     listen_host: str = "127.0.0.1"
-    listen_port: int = 8080
+    listen_port: int = 9000
     request_timeout_sec: float = 120.0
-    max_attempts_per_request: int = 3
+    max_attempts_per_request: int = 2
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     instances: list[InstanceConfig]
 
 
 class RouteDecision(BaseModel):
-    strategy: Literal["random", "round_robin", "prefix_hash"]
-    prefix_key: str
+    strategy: RouteStrategy
+    prefix_source: str
+    prefix_key_preview: str
+    prefix_length: int
+    prefix_hash: str
     backend_index: int
-    target_backend: str
+    target_backend: InstanceConfig
 
 
 class PrefixRouter:
+    """Lightweight routing layer for vLLM OpenAI-compatible replicas.
+
+    The router itself does not manage KV cache. It only makes requests with the
+    same or similar prefix more likely to reach the same vLLM instance, so that
+    vLLM Automatic Prefix Caching has more opportunities to reuse cached blocks.
+    """
+
     def __init__(self, config: ForwarderConfig) -> None:
+        if not config.instances:
+            raise ValueError("At least one backend instance must be configured")
         self.config = config
         self.backends = list(config.instances)
         self._rr_counter = 0
         self._rr_lock = asyncio.Lock()
-        self.backend_successes: dict[str, int] = {b.name: 0 for b in self.backends}
-        self.backend_failures: dict[str, int] = {b.name: 0 for b in self.backends}
+        self.backend_successes: Counter[str] = Counter()
+        self.backend_failures: Counter[str] = Counter()
+        self.backend_selected: Counter[str] = Counter()
+        self.strategy_counter: Counter[str] = Counter()
+        self.prefix_counter: Counter[str] = Counter()
 
     def _normalize_prefix(self, text: str) -> str:
         normalized = " ".join(text.split())
@@ -74,45 +92,56 @@ class PrefixRouter:
         messages = payload.get("messages")
         if not isinstance(messages, list):
             return ""
+
         texts: list[str] = []
         for message in messages:
-            if not isinstance(message, dict):
-                continue
-            if message.get("role") != role:
+            if not isinstance(message, dict) or message.get("role") != role:
                 continue
             text = extract_text_from_content(message.get("content"))
             if text.strip():
                 texts.append(text.strip())
         return "\n".join(texts).strip()
 
-    def extract_prefix_key(self, payload: dict[str, Any]) -> str:
+    def extract_prefix_key(self, payload: dict[str, Any]) -> tuple[str, str]:
+        """Return (prefix_key, prefix_source).
+
+        Priority is intentionally aligned with the project report:
+        1. explicit routing.prefix_key for controllable experiments;
+        2. system prompt for shared role/system instructions;
+        3. RAG/document field when provided;
+        4. user prompt / prompt fallback for legacy requests.
+        """
         routing_obj = payload.get("routing")
         if isinstance(routing_obj, dict):
             raw_prefix = routing_obj.get("prefix_key")
             if isinstance(raw_prefix, str) and raw_prefix.strip():
-                return self._normalize_prefix(raw_prefix.strip())
+                return self._normalize_prefix(raw_prefix.strip()), "routing.prefix_key"
 
-        # Fallback: system prompt -> user prompt -> prompt field
         system_text = self._extract_role_text(payload, "system")
         if system_text:
-            return self._normalize_prefix(system_text)
+            return self._normalize_prefix(system_text), "messages.system"
+
+        rag_obj = payload.get("rag")
+        if isinstance(rag_obj, dict):
+            raw_doc = rag_obj.get("document") or rag_obj.get("doc") or rag_obj.get("context")
+            if isinstance(raw_doc, str) and raw_doc.strip():
+                return self._normalize_prefix(raw_doc.strip()), "rag.document"
 
         user_text = self._extract_role_text(payload, "user")
         if user_text:
-            return self._normalize_prefix(user_text)
+            return self._normalize_prefix(user_text), "messages.user"
 
         prompt = payload.get("prompt")
         if isinstance(prompt, str) and prompt.strip():
-            return self._normalize_prefix(prompt.strip())
+            return self._normalize_prefix(prompt.strip()), "prompt"
         if isinstance(prompt, list):
             joined = "\n".join(str(x) for x in prompt if isinstance(x, str)).strip()
             if joined:
-                return self._normalize_prefix(joined)
-        return ""
+                return self._normalize_prefix(joined), "prompt[]"
 
-    def extract_strategy(
-        self, payload: dict[str, Any]
-    ) -> Literal["random", "round_robin", "prefix_hash"]:
+        return "", "empty"
+
+    def extract_strategy(self, payload: dict[str, Any]) -> RouteStrategy:
         routing_obj = payload.get("routing")
         if isinstance(routing_obj, dict):
             route_strategy = routing_obj.get("route_strategy")
@@ -120,18 +149,10 @@ class PrefixRouter:
                 return route_strategy
         return self.config.routing.route_strategy
 
-    async def _select_backend_index(
-        self,
-        strategy: Literal["random", "round_robin", "prefix_hash"],
-        prefix_key: str,
-    ) -> int:
+    async def _select_backend_index(self, strategy: RouteStrategy, prefix_key: str) -> int:
         backend_count = len(self.backends)
-        if backend_count == 0:
-            raise ValueError("No backend instances configured")
-
         if strategy == "random":
             return random.randrange(backend_count)
-
         if strategy == "round_robin":
             async with self._rr_lock:
                 idx = self._rr_counter % backend_count
@@ -145,31 +166,51 @@ class PrefixRouter:
 
     async def decide(self, payload: dict[str, Any]) -> RouteDecision:
         strategy = self.extract_strategy(payload)
-        prefix_key = self.extract_prefix_key(payload)
+        prefix_key, prefix_source = self.extract_prefix_key(payload)
         backend_index = await self._select_backend_index(strategy, prefix_key)
+        prefix_hash = hashlib.sha256((prefix_key or "__empty_prefix__").encode("utf-8")).hexdigest()[:8]
+        target = self.backends[backend_index]
+
+        self.backend_selected[target.name] += 1
+        self.strategy_counter[strategy] += 1
+        if prefix_key:
+            self.prefix_counter[prefix_hash] += 1
+
         return RouteDecision(
             strategy=strategy,
-            prefix_key=prefix_key,
+            prefix_source=prefix_source,
+            prefix_key_preview=prefix_key[:120],
+            prefix_length=len(prefix_key),
+            prefix_hash=prefix_hash,
             backend_index=backend_index,
-            target_backend=self.backends[backend_index].name,
+            target_backend=target,
         )
 
     def mark_success(self, backend_name: str) -> None:
-        self.backend_successes[backend_name] = self.backend_successes.get(backend_name, 0) + 1
+        self.backend_successes[backend_name] += 1
 
     def mark_failure(self, backend_name: str) -> None:
-        self.backend_failures[backend_name] = self.backend_failures.get(backend_name, 0) + 1
+        self.backend_failures[backend_name] += 1
 
     def stats(self) -> dict[str, Any]:
         backends: dict[str, Any] = {}
+        selected_total = sum(self.backend_selected.values()) or 1
         for inst in self.backends:
+            selected = self.backend_selected[inst.name]
             backends[inst.name] = {
-                "successes": self.backend_successes.get(inst.name, 0),
-                "failures": self.backend_failures.get(inst.name, 0),
+                "base_url": inst.base_url,
+                "selected": selected,
+                "selected_ratio": round(selected / selected_total, 4),
+                "successes": self.backend_successes[inst.name],
+                "failures": self.backend_failures[inst.name],
             }
+
         return {
             "route_strategy_default": self.config.routing.route_strategy,
             "backend_count": len(self.backends),
+            "strategy_counter": dict(self.strategy_counter),
+            "unique_prefix_hashes": len(self.prefix_counter),
+            "top_prefix_hashes": self.prefix_counter.most_common(10),
             "backends": backends,
         }
 
@@ -211,9 +252,7 @@ def extract_text_from_content(content: Any) -> str:
 
 def build_upstream_headers(request: Request, api_key: str | None) -> dict[str, str]:
     hop_by_hop = {"host", "connection", "content-length"}
-    headers = {
-        k: v for k, v in request.headers.items() if k.lower() not in hop_by_hop
-    }
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in hop_by_hop}
     headers["content-type"] = "application/json"
     if api_key and api_key.upper() != "EMPTY":
         headers["authorization"] = f"Bearer {api_key}"
@@ -227,12 +266,11 @@ def is_retryable_status(status_code: int) -> bool:
 def strip_routing(payload: dict[str, Any]) -> dict[str, Any]:
     upstream_payload = dict(payload)
     upstream_payload.pop("routing", None)
+    upstream_payload.pop("rag", None)
     return upstream_payload
 
 
-def build_candidate_indices(
-    first_index: int, backend_count: int, max_attempts: int
-) -> list[int]:
+def build_candidate_indices(first_index: int, backend_count: int, max_attempts: int) -> list[int]:
     if backend_count <= 0:
         return []
     attempts = max(1, min(max_attempts, backend_count))
@@ -276,47 +314,33 @@ def create_app(config: ForwarderConfig) -> FastAPI:
 
     @app.post("/router/debug_route")
     async def debug_route(request: Request) -> dict[str, Any]:
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        payload = await parse_json_object(request)
         decision: RouteDecision = await app.state.router.decide(payload)
         return decision.model_dump()
 
     @app.get("/router/request_logs")
     async def request_logs(limit: int = 50) -> dict[str, Any]:
         logs = list(app.state.request_logs)
-        safe_limit = max(1, min(limit, len(logs), 200))
-        return {"count": len(logs), "logs": logs[-safe_limit:]}
+        safe_limit = max(1, min(limit, len(logs), 2000)) if logs else 0
+        return {"count": len(logs), "logs": logs[-safe_limit:] if safe_limit else []}
 
     async def route_request(request: Request, upstream_path: str) -> Response:
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
-
+        payload = await parse_json_object(request)
         router_obj: PrefixRouter = app.state.router
         decision = await router_obj.decide(payload)
-        backend_count = len(router_obj.backends)
         candidate_indices = build_candidate_indices(
-            decision.backend_index, backend_count, config.max_attempts_per_request
+            decision.backend_index,
+            len(router_obj.backends),
+            config.max_attempts_per_request,
         )
         if not candidate_indices:
             raise HTTPException(status_code=503, detail="No available vLLM instances")
 
-        request_id = (
-            request.headers.get("x-request-id")
-            or request.headers.get("X-Request-Id")
-            or uuid.uuid4().hex
-        )
-        start_time = now_iso()
+        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+        started_at = now_iso()
+        start_perf = time.perf_counter()
         stream_mode = bool(payload.get("stream", False))
-        timeout = config.request_timeout_sec
-        upstream_payload = strip_routing(payload)  # Must remove "routing" before forwarding.
+        upstream_payload = strip_routing(payload)
         final_backend_index: int | None = None
         final_target_backend = ""
         upstream_status: int | None = None
@@ -324,46 +348,45 @@ def create_app(config: ForwarderConfig) -> FastAPI:
 
         try:
             if stream_mode:
-                response, final_backend_index, final_target_backend = (
-                    await handle_streaming_request(
-                        app=app,
-                        request=request,
-                        payload=upstream_payload,
-                        candidate_indices=candidate_indices,
-                        timeout=timeout,
-                        upstream_path=upstream_path,
-                    )
-                )
-                return response
-
-            response, final_backend_index, final_target_backend, upstream_status = (
-                await handle_non_stream_request(
+                response, final_backend_index, final_target_backend, upstream_status = await handle_streaming_request(
                     app=app,
                     request=request,
                     payload=upstream_payload,
                     candidate_indices=candidate_indices,
-                    timeout=timeout,
+                    timeout=config.request_timeout_sec,
                     upstream_path=upstream_path,
                 )
+                return response
+
+            response, final_backend_index, final_target_backend, upstream_status = await handle_non_stream_request(
+                app=app,
+                request=request,
+                payload=upstream_payload,
+                candidate_indices=candidate_indices,
+                timeout=config.request_timeout_sec,
+                upstream_path=upstream_path,
             )
             return response
         except Exception as exc:
             error_message = str(exc)
             raise
         finally:
-            end_time = now_iso()
+            elapsed_ms = (time.perf_counter() - start_perf) * 1000
             append_request_log(
                 app,
                 {
                     "request_id": request_id,
                     "strategy": decision.strategy,
-                    "prefix_key": decision.prefix_key,
+                    "prefix_source": decision.prefix_source,
+                    "prefix_hash": decision.prefix_hash,
+                    "prefix_length": decision.prefix_length,
                     "backend_index": decision.backend_index,
-                    "target_backend": decision.target_backend,
+                    "target_backend": decision.target_backend.name,
                     "final_backend_index": final_backend_index,
                     "final_target_backend": final_target_backend,
-                    "start_time": start_time,
-                    "end_time": end_time,
+                    "started_at": started_at,
+                    "ended_at": now_iso(),
+                    "elapsed_ms_until_response_object": round(elapsed_ms, 3),
                     "stream": stream_mode,
                     "upstream_status": upstream_status,
                     "error": error_message,
@@ -379,6 +402,16 @@ def create_app(config: ForwarderConfig) -> FastAPI:
         return await route_request(request, "/v1/completions")
 
     return app
+
+
+async def parse_json_object(request: Request) -> dict[str, Any]:
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    return payload
 
 
 async def handle_non_stream_request(
@@ -401,9 +434,12 @@ async def handle_non_stream_request(
         final_index = idx
         final_backend = inst.name
         try:
-            url = f"{inst.base_url.rstrip('/')}{upstream_path}"
-            headers = build_upstream_headers(request, inst.api_key)
-            response = await client.post(url, json=payload, headers=headers, timeout=timeout)
+            response = await client.post(
+                f"{inst.base_url.rstrip('/')}{upstream_path}",
+                json=payload,
+                headers=build_upstream_headers(request, inst.api_key),
+                timeout=inst.timeout_sec or timeout,
+            )
             final_status = response.status_code
             if 200 <= response.status_code < 300:
                 router.mark_success(inst.name)
@@ -440,12 +476,7 @@ async def handle_non_stream_request(
     if last_error is not None:
         code, message = last_error
         if 400 <= code < 500:
-            return (
-                JSONResponse(status_code=code, content={"error": message}),
-                final_index,
-                final_backend,
-                code,
-            )
+            return JSONResponse(status_code=code, content={"error": message}), final_index, final_backend, code
         return (
             JSONResponse(
                 status_code=503,
@@ -456,12 +487,7 @@ async def handle_non_stream_request(
             503,
         )
 
-    return (
-        JSONResponse(status_code=503, content={"error": "All candidate instances failed"}),
-        final_index,
-        final_backend,
-        503,
-    )
+    return JSONResponse(status_code=503, content={"error": "All candidate instances failed"}), final_index, final_backend, 503
 
 
 async def handle_streaming_request(
@@ -471,13 +497,14 @@ async def handle_streaming_request(
     candidate_indices: list[int],
     timeout: float,
     upstream_path: str,
-) -> tuple[Response, int | None, str]:
+) -> tuple[Response, int | None, str, int | None]:
     client: httpx.AsyncClient = app.state.client
     router: PrefixRouter = app.state.router
     chosen: tuple[int, str, Any, httpx.Response, str] | None = None
     last_error: str | None = None
     final_index: int | None = None
     final_backend = ""
+    final_status: int | None = None
 
     for idx in candidate_indices:
         inst = router.backends[idx]
@@ -488,10 +515,11 @@ async def handle_streaming_request(
             f"{inst.base_url.rstrip('/')}{upstream_path}",
             headers=build_upstream_headers(request, inst.api_key),
             json=payload,
-            timeout=timeout,
+            timeout=inst.timeout_sec or timeout,
         )
         try:
             upstream = await stream_ctx.__aenter__()
+            final_status = upstream.status_code
             if not (200 <= upstream.status_code < 300):
                 raw_body = await upstream.aread()
                 body = raw_body.decode("utf-8", errors="ignore")[:1200]
@@ -503,12 +531,11 @@ async def handle_streaming_request(
                         Response(
                             content=raw_body,
                             status_code=upstream.status_code,
-                            media_type=upstream.headers.get(
-                                "content-type", "application/json"
-                            ),
+                            media_type=upstream.headers.get("content-type", "application/json"),
                         ),
                         final_index,
                         final_backend,
+                        upstream.status_code,
                     )
                 continue
 
@@ -518,6 +545,7 @@ async def handle_streaming_request(
         except Exception as exc:
             router.mark_failure(inst.name)
             last_error = f"{inst.name} stream failed: {exc}"
+            final_status = 503
             try:
                 await stream_ctx.__aexit__(None, None, None)
             except Exception:
@@ -531,6 +559,7 @@ async def handle_streaming_request(
             ),
             final_index,
             final_backend,
+            final_status or 503,
         )
 
     chosen_index, chosen_backend, stream_ctx, upstream, media_type = chosen
@@ -553,21 +582,12 @@ async def handle_streaming_request(
                 else:
                     router.mark_failure(chosen_backend)
 
-    return (
-        StreamingResponse(stream_generator(), media_type=media_type),
-        chosen_index,
-        chosen_backend,
-    )
+    return StreamingResponse(stream_generator(), media_type=media_type), chosen_index, chosen_backend, final_status
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="vLLM prefix-cache-aware forwarder")
-    parser.add_argument(
-        "--config",
-        type=str,
-        default="config.yaml",
-        help="Path to YAML config file",
-    )
+    parser.add_argument("--config", type=str, default="config.yaml", help="Path to YAML config file")
     parser.add_argument(
         "--log-level",
         type=str,
@@ -582,12 +602,7 @@ def main() -> None:
     args = parse_args()
     config = load_config(args.config)
     app = create_app(config)
-    uvicorn.run(
-        app,
-        host=config.listen_host,
-        port=config.listen_port,
-        log_level=args.log_level,
-    )
+    uvicorn.run(app, host=config.listen_host, port=config.listen_port, log_level=args.log_level)
 
 
 if __name__ == "__main__":
