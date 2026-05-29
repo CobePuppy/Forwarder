@@ -27,7 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--strategy",
         type=str,
-        choices=["random", "round_robin", "prefix_hash"],
+        choices=["random", "round_robin", "prefix_hash", "least_inflight", "prefix_load_balance"],
         default="prefix_hash",
         help="Routing strategy passed to routing.route_strategy",
     )

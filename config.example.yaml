@@ -6,10 +6,14 @@ request_timeout_sec: 120
 max_attempts_per_request: 2
 
 routing:
-  # random | round_robin | prefix_hash
+  # random | round_robin | prefix_hash | least_inflight | prefix_load_balance
   # prefix_hash is the proposed prefix-cache-aware routing strategy.
+  # least_inflight picks the backend with the fewest active requests.
+  # prefix_load_balance keeps prefix locality unless the preferred backend is
+  # more than load_balance_threshold requests busier than the least-loaded one.
   route_strategy: "prefix_hash"
   prefix_max_chars: 2048
+  load_balance_threshold: 1
   request_log_size: 5000
 
 instances:

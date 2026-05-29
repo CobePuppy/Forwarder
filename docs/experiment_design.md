@@ -4,13 +4,15 @@
 
 ## 1. 对比策略
 
-实验比较三种策略：
+实验比较五种策略：
 
 | 策略 | 类型 | 预期作用 |
 | --- | --- | --- |
 | random | 随机基线 | 不考虑负载，也不考虑前缀 |
 | round_robin | 负载均衡基线 | 请求均匀分散，但可能拆散同前缀请求 |
 | prefix_hash | 本项目策略 | 同前缀请求固定映射到同一实例，提高缓存复用机会 |
+| least_inflight | 动态负载均衡策略 | 选择当前活跃请求数最少的实例，观察排队压力和负载分布 |
+| prefix_load_balance | 前缀感知负载均衡策略 | 优先保持同前缀集中，热点过载时回退到低负载实例 |
 
 ## 2. 测试负载
 
@@ -27,7 +29,7 @@
 | --- | --- |
 | 模型 | Qwen/Qwen2.5-1.5B-Instruct 或更小模型 |
 | vLLM 实例数 | 2 个，端口 8000 / 8001 |
-| 路由策略 | random / round_robin / prefix_hash |
+| 路由策略 | random / round_robin / prefix_hash / least_inflight / prefix_load_balance |
 | 并发数 | 1 / 2 / 4 / 8，根据显存和机器情况选择 |
 | 输出长度 | 128 tokens 左右 |
 | 请求类型 | 普通问答、共享 system prompt、RAG 共享文档、多轮对话 |
@@ -56,10 +58,10 @@ P50 表示中位数表现，P95 表示尾部延迟。系统实验不能只看平
 
 ### 路由集中率与负载均衡
 
-可通过 `/router/stats` 和 `/router/request_logs` 观察同一 `prefix_hash` 是否集中到同一后端，以及各实例 `selected_ratio` 是否过于不均衡。
+可通过 `/router/stats` 和 `/router/request_logs` 观察同一 `prefix_hash` 是否集中到同一后端，以及各实例 `selected_ratio`、`inflight` 是否过于不均衡。`prefix_load_balance` 的请求日志还会记录 `preferred_backend_index` 和 `load_balance_fallback`，便于判断是否触发了负载回退。
 
 ## 5. 结果解释建议
 
 如果实验中 `prefix_hash` 在 `rag_shared_doc`、`shared_system`、`multi_turn` 场景下 TTFT p50/p95 低于 `random` 和 `round_robin`，说明路由层确实增强了 Prefix Cache 复用机会。如果在 `random_qa` 场景下优势不明显，这是合理的，因为没有共享前缀时 Prefix Caching 本来就难以发挥作用。
 
-同时需要注意，如果某一类前缀请求非常集中，`prefix_hash` 可能造成某个实例负载偏高。因此中期报告里可以把它作为“后续优化方向”：在 Prefix-Hash 基础上加入热点前缀检测、虚拟节点、一致性哈希或负载阈值回退。
+同时需要注意，如果某一类前缀请求非常集中，`prefix_hash` 可能造成某个实例负载偏高。此时可以重点对比 `least_inflight` 和 `prefix_load_balance`：前者更偏向均衡负载，后者尝试在 Prefix Cache 命中机会和尾延迟之间折中。

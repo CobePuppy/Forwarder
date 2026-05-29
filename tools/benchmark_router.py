@@ -161,7 +161,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default="http://127.0.0.1:9000")
     parser.add_argument("--workload", required=True)
-    parser.add_argument("--strategies", nargs="+", default=["random", "round_robin", "prefix_hash"])
+    parser.add_argument(
+        "--strategies",
+        nargs="+",
+        default=["random", "round_robin", "prefix_hash", "least_inflight", "prefix_load_balance"],
+    )
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--output", default="results/benchmark.jsonl")

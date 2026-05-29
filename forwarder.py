@@ -12,7 +12,7 @@ from collections import Counter, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Literal, Optional
 
 import httpx
 import uvicorn
@@ -28,19 +28,34 @@ if not logger.handlers:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
 
-RouteStrategy = Literal["random", "round_robin", "prefix_hash"]
+RouteStrategy = Literal[
+    "random",
+    "round_robin",
+    "prefix_hash",
+    "least_inflight",
+    "prefix_load_balance",
+]
+
+ROUTE_STRATEGIES: set[str] = {
+    "random",
+    "round_robin",
+    "prefix_hash",
+    "least_inflight",
+    "prefix_load_balance",
+}
 
 
 class InstanceConfig(BaseModel):
     name: str
     base_url: str
-    api_key: str | None = None
-    timeout_sec: float | None = None
+    api_key: Optional[str] = None
+    timeout_sec: Optional[float] = None
 
 
 class RoutingConfig(BaseModel):
     route_strategy: RouteStrategy = "prefix_hash"
     prefix_max_chars: int = 2048
+    load_balance_threshold: int = Field(default=1, ge=0)
     request_log_size: int = 2000
 
 
@@ -59,8 +74,12 @@ class RouteDecision(BaseModel):
     prefix_key_preview: str
     prefix_length: int
     prefix_hash: str
+    preferred_backend_index: Optional[int] = None
     backend_index: int
     target_backend: InstanceConfig
+    backend_inflight_at_decision: int = 0
+    least_inflight_at_decision: int = 0
+    load_balance_fallback: bool = False
 
 
 class PrefixRouter:
@@ -77,10 +96,12 @@ class PrefixRouter:
         self.config = config
         self.backends = list(config.instances)
         self._rr_counter = 0
-        self._rr_lock = asyncio.Lock()
+        self._least_inflight_counter = 0
+        self._selection_lock = asyncio.Lock()
         self.backend_successes: Counter[str] = Counter()
         self.backend_failures: Counter[str] = Counter()
         self.backend_selected: Counter[str] = Counter()
+        self.backend_inflight: Counter[str] = Counter()
         self.strategy_counter: Counter[str] = Counter()
         self.prefix_counter: Counter[str] = Counter()
 
@@ -145,36 +166,81 @@ class PrefixRouter:
         routing_obj = payload.get("routing")
         if isinstance(routing_obj, dict):
             route_strategy = routing_obj.get("route_strategy")
-            if route_strategy in {"random", "round_robin", "prefix_hash"}:
+            if route_strategy in ROUTE_STRATEGIES:
                 return route_strategy
         return self.config.routing.route_strategy
 
-    async def _select_backend_index(self, strategy: RouteStrategy, prefix_key: str) -> int:
-        backend_count = len(self.backends)
-        if strategy == "random":
-            return random.randrange(backend_count)
-        if strategy == "round_robin":
-            async with self._rr_lock:
-                idx = self._rr_counter % backend_count
-                self._rr_counter += 1
-                return idx
-
+    def _prefix_hash_backend_index(self, prefix_key: str) -> int:
         hashed_input = prefix_key or "__empty_prefix__"
         digest = hashlib.sha256(hashed_input.encode("utf-8")).digest()
         hashed_value = int.from_bytes(digest[:8], byteorder="big", signed=False)
-        return hashed_value % backend_count
+        return hashed_value % len(self.backends)
 
-    async def decide(self, payload: dict[str, Any]) -> RouteDecision:
+    def _current_inflight(self, index: int) -> int:
+        return self.backend_inflight[self.backends[index].name]
+
+    def _least_inflight_indices(self) -> tuple[list[int], int]:
+        loads = [self._current_inflight(i) for i in range(len(self.backends))]
+        least = min(loads)
+        return [i for i, value in enumerate(loads) if value == least], least
+
+    def _choose_tiebreak_index(self, candidates: list[int]) -> int:
+        candidate_set = set(candidates)
+        backend_count = len(self.backends)
+        for offset in range(backend_count):
+            idx = (self._least_inflight_counter + offset) % backend_count
+            if idx in candidate_set:
+                self._least_inflight_counter = (idx + 1) % backend_count
+                return idx
+        return candidates[0]
+
+    def _select_backend_index_locked(
+        self, strategy: RouteStrategy, prefix_key: str
+    ) -> tuple[int, int | None, int, bool]:
+        backend_count = len(self.backends)
+        if strategy == "random":
+            idx = random.randrange(backend_count)
+            least = min(self._current_inflight(i) for i in range(backend_count))
+            return idx, None, least, False
+        if strategy == "round_robin":
+            idx = self._rr_counter % backend_count
+            self._rr_counter = (self._rr_counter + 1) % backend_count
+            least = min(self._current_inflight(i) for i in range(backend_count))
+            return idx, None, least, False
+        if strategy == "least_inflight":
+            candidates, least = self._least_inflight_indices()
+            return self._choose_tiebreak_index(candidates), None, least, False
+
+        preferred = self._prefix_hash_backend_index(prefix_key)
+        if strategy == "prefix_load_balance":
+            candidates, least = self._least_inflight_indices()
+            preferred_load = self._current_inflight(preferred)
+            overloaded = preferred_load > least + self.config.routing.load_balance_threshold
+            if overloaded:
+                return self._choose_tiebreak_index(candidates), preferred, least, True
+            return preferred, preferred, least, False
+
+        least = min(self._current_inflight(i) for i in range(backend_count))
+        return preferred, preferred, least, False
+
+    async def decide(self, payload: dict[str, Any], reserve: bool = False) -> RouteDecision:
         strategy = self.extract_strategy(payload)
         prefix_key, prefix_source = self.extract_prefix_key(payload)
-        backend_index = await self._select_backend_index(strategy, prefix_key)
         prefix_hash = hashlib.sha256((prefix_key or "__empty_prefix__").encode("utf-8")).hexdigest()[:8]
-        target = self.backends[backend_index]
 
-        self.backend_selected[target.name] += 1
-        self.strategy_counter[strategy] += 1
-        if prefix_key:
-            self.prefix_counter[prefix_hash] += 1
+        async with self._selection_lock:
+            backend_index, preferred_backend_index, least_inflight, fallback = self._select_backend_index_locked(
+                strategy, prefix_key
+            )
+            target = self.backends[backend_index]
+            inflight_at_decision = self.backend_inflight[target.name]
+
+            self.backend_selected[target.name] += 1
+            self.strategy_counter[strategy] += 1
+            if prefix_key:
+                self.prefix_counter[prefix_hash] += 1
+            if reserve:
+                self.backend_inflight[target.name] += 1
 
         return RouteDecision(
             strategy=strategy,
@@ -182,9 +248,18 @@ class PrefixRouter:
             prefix_key_preview=prefix_key[:120],
             prefix_length=len(prefix_key),
             prefix_hash=prefix_hash,
+            preferred_backend_index=preferred_backend_index,
             backend_index=backend_index,
             target_backend=target,
+            backend_inflight_at_decision=inflight_at_decision,
+            least_inflight_at_decision=least_inflight,
+            load_balance_fallback=fallback,
         )
+
+    async def release_backend(self, backend_name: str) -> None:
+        async with self._selection_lock:
+            if self.backend_inflight[backend_name] > 0:
+                self.backend_inflight[backend_name] -= 1
 
     def mark_success(self, backend_name: str) -> None:
         self.backend_successes[backend_name] += 1
@@ -201,12 +276,14 @@ class PrefixRouter:
                 "base_url": inst.base_url,
                 "selected": selected,
                 "selected_ratio": round(selected / selected_total, 4),
+                "inflight": self.backend_inflight[inst.name],
                 "successes": self.backend_successes[inst.name],
                 "failures": self.backend_failures[inst.name],
             }
 
         return {
             "route_strategy_default": self.config.routing.route_strategy,
+            "load_balance_threshold": self.config.routing.load_balance_threshold,
             "backend_count": len(self.backends),
             "strategy_counter": dict(self.strategy_counter),
             "unique_prefix_hashes": len(self.prefix_counter),
@@ -327,7 +404,7 @@ def create_app(config: ForwarderConfig) -> FastAPI:
     async def route_request(request: Request, upstream_path: str) -> Response:
         payload = await parse_json_object(request)
         router_obj: PrefixRouter = app.state.router
-        decision = await router_obj.decide(payload)
+        decision = await router_obj.decide(payload, reserve=True)
         candidate_indices = build_candidate_indices(
             decision.backend_index,
             len(router_obj.backends),
@@ -345,6 +422,7 @@ def create_app(config: ForwarderConfig) -> FastAPI:
         final_target_backend = ""
         upstream_status: int | None = None
         error_message: str | None = None
+        release_reserved_on_return = True
 
         try:
             if stream_mode:
@@ -355,7 +433,10 @@ def create_app(config: ForwarderConfig) -> FastAPI:
                     candidate_indices=candidate_indices,
                     timeout=config.request_timeout_sec,
                     upstream_path=upstream_path,
+                    reserved_backend_name=decision.target_backend.name,
                 )
+                if isinstance(response, StreamingResponse):
+                    release_reserved_on_return = False
                 return response
 
             response, final_backend_index, final_target_backend, upstream_status = await handle_non_stream_request(
@@ -372,6 +453,8 @@ def create_app(config: ForwarderConfig) -> FastAPI:
             raise
         finally:
             elapsed_ms = (time.perf_counter() - start_perf) * 1000
+            if release_reserved_on_return:
+                await router_obj.release_backend(decision.target_backend.name)
             append_request_log(
                 app,
                 {
@@ -382,6 +465,10 @@ def create_app(config: ForwarderConfig) -> FastAPI:
                     "prefix_length": decision.prefix_length,
                     "backend_index": decision.backend_index,
                     "target_backend": decision.target_backend.name,
+                    "preferred_backend_index": decision.preferred_backend_index,
+                    "backend_inflight_at_decision": decision.backend_inflight_at_decision,
+                    "least_inflight_at_decision": decision.least_inflight_at_decision,
+                    "load_balance_fallback": decision.load_balance_fallback,
                     "final_backend_index": final_backend_index,
                     "final_target_backend": final_target_backend,
                     "started_at": started_at,
@@ -497,6 +584,7 @@ async def handle_streaming_request(
     candidate_indices: list[int],
     timeout: float,
     upstream_path: str,
+    reserved_backend_name: str,
 ) -> tuple[Response, int | None, str, int | None]:
     client: httpx.AsyncClient = app.state.client
     router: PrefixRouter = app.state.router
@@ -581,6 +669,7 @@ async def handle_streaming_request(
                     router.mark_success(chosen_backend)
                 else:
                     router.mark_failure(chosen_backend)
+                await router.release_backend(reserved_backend_name)
 
     return StreamingResponse(stream_generator(), media_type=media_type), chosen_index, chosen_backend, final_status
 
