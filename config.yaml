@@ -4,9 +4,13 @@ request_timeout_sec: 120
 max_attempts_per_request: 3
 
 routing:
-  route_strategy: "prefix_hash" # random | round_robin | prefix_hash | least_inflight | prefix_load_balance
+  route_strategy: "prefix_hash" # random | round_robin | prefix_hash | least_inflight | prefix_load_balance | smart_hotspot
   prefix_max_chars: 120
   load_balance_threshold: 1
+  hotspot_threshold: 10
+  hotspot_window_sec: 60
+  hotspot_cleanup_interval_sec: 60
+  hotspot_idle_ttl_sec: 300
   request_log_size: 2000
 
 instances:

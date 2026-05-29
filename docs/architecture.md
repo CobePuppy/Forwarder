@@ -14,7 +14,7 @@ Forwarder 是本项目的核心原型，主要职责包括：
 
 1. 接收 `/v1/chat/completions` 和 `/v1/completions` 请求；
 2. 从请求中提取可代表共享前缀的 `prefix_key`；
-3. 根据 `random`、`round_robin`、`prefix_hash`、`least_inflight` 或 `prefix_load_balance` 选择后端实例；
+3. 根据 `random`、`round_robin`、`prefix_hash`、`least_inflight`、`prefix_load_balance` 或 `smart_hotspot` 选择后端实例；
 4. 删除自定义的 `routing` 字段后，把请求转发给 vLLM；
 5. 在上游失败时按候选实例顺序进行有限重试；
 6. 记录请求日志，方便后续分析路由集中率和负载均衡情况。
@@ -63,4 +63,4 @@ Automatic Prefix Caching 的收益来自“新请求与已有请求共享相同�
 
 Prefix-Hash Routing 会提高同前缀请求的集中度，但也可能造成热点前缀集中到某个实例，引发负载不均。因此实验部分不仅要看 TTFT 是否下降，也要看实例选择比例、p95 延迟和失败率。如果某个前缀过热，后续可以在 Prefix-Hash 基础上加入负载阈值或虚拟节点，但中期阶段先实现最小可验证版本即可。
 
-当前实现已经补充了两个负载均衡策略：`least_inflight` 会选择活跃请求数最少的实例；`prefix_load_balance` 会先按 Prefix-Hash 选择实例，只有当该实例比最空闲实例多出超过 `load_balance_threshold` 个活跃请求时，才回退到低负载实例。这样可以在小样本压测中直接观察“缓存局部性”和“负载均衡”的权衡。
+当前实现已经补充了三个负载均衡相关策略：`least_inflight` 会选择活跃请求数最少的实例；`prefix_load_balance` 会先按 Prefix-Hash 选择实例，只有当该实例比最空闲实例多出超过 `load_balance_threshold` 个活跃请求时，才回退到低负载实例；`smart_hotspot` 会统计每个 prefix key 在滑动时间窗口内的请求次数，未达热点阈值时保持 Prefix-Hash，达到阈值后临时切到 Least-In-Flight，窗口滑动降温后自动恢复。这样可以在小样本压测中直接观察“缓存局部性”“负载均衡”和“热点冷却”的权衡。

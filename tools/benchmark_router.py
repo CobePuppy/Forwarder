@@ -164,7 +164,14 @@ def main() -> None:
     parser.add_argument(
         "--strategies",
         nargs="+",
-        default=["random", "round_robin", "prefix_hash", "least_inflight", "prefix_load_balance"],
+        default=[
+            "random",
+            "round_robin",
+            "prefix_hash",
+            "least_inflight",
+            "prefix_load_balance",
+            "smart_hotspot",
+        ],
     )
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=1)

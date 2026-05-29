@@ -6,14 +6,20 @@ request_timeout_sec: 120
 max_attempts_per_request: 2
 
 routing:
-  # random | round_robin | prefix_hash | least_inflight | prefix_load_balance
+  # random | round_robin | prefix_hash | least_inflight | prefix_load_balance | smart_hotspot
   # prefix_hash is the proposed prefix-cache-aware routing strategy.
   # least_inflight picks the backend with the fewest active requests.
   # prefix_load_balance keeps prefix locality unless the preferred backend is
   # more than load_balance_threshold requests busier than the least-loaded one.
+  # smart_hotspot uses prefix_hash by default, then switches hot prefixes to
+  # least_inflight when they reach hotspot_threshold requests in hotspot_window_sec.
   route_strategy: "prefix_hash"
   prefix_max_chars: 2048
   load_balance_threshold: 1
+  hotspot_threshold: 10
+  hotspot_window_sec: 60
+  hotspot_cleanup_interval_sec: 60
+  hotspot_idle_ttl_sec: 300
   request_log_size: 5000
 
 instances:

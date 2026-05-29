@@ -78,7 +78,7 @@ def build_rag_shared_doc(model: str, n: int) -> list[dict]:
         "Automatic Prefix Caching 会缓存已经处理过的前缀 KV Cache。"
         "当多个请求共享相同的 system prompt、RAG 文档片段或多轮对话历史时，"
         "后续请求可以减少重复 prefill 计算。本文实验比较 random、round_robin、"
-        "prefix_hash、least_inflight 和 prefix_load_balance。"
+        "prefix_hash、least_inflight、prefix_load_balance 和 smart_hotspot。"
     )
     doc_b = (
         "【文档B：在线推理指标说明】"
@@ -113,8 +113,8 @@ def build_multi_turn(model: str, n: int) -> list[dict]:
         {"role": "system", "content": "你是一个 vLLM 项目指导助手。"},
         {"role": "user", "content": "我们要做 vLLM Prefix Cache 感知路由。"},
         {"role": "assistant", "content": "可以，把路由层放在客户端和多个 vLLM 实例之间。"},
-        {"role": "user", "content": "先比较 random、round_robin、prefix_hash、least_inflight 和 prefix_load_balance。"},
-        {"role": "assistant", "content": "这些策略可以分别作为随机基线、静态负载均衡基线、前缀感知策略和动态负载均衡策略。"},
+        {"role": "user", "content": "先比较 random、round_robin、prefix_hash、least_inflight、prefix_load_balance 和 smart_hotspot。"},
+        {"role": "assistant", "content": "这些策略可以分别作为随机基线、静态负载均衡基线、前缀感知策略、动态负载均衡策略和热点前缀自适应策略。"},
     ]
     questions = [
         "下一步应该怎么设计压测？",

@@ -19,7 +19,7 @@ vLLM 通过 PagedAttention、continuous batching 和 Automatic Prefix Caching �
 
 1. 搭建基于 vLLM 的在线推理服务环境，跑通 OpenAI-compatible Chat Completions 接口，并开启 Automatic Prefix Caching。
 2. 实现轻量级 Python Prefix Cache 感知路由层，支持接收客户端请求、提取 prefix key、选择目标 vLLM 实例并转发请求。
-3. 实现并对比 `random`、`round_robin`、`prefix_hash`、`least_inflight`、`prefix_load_balance` 等路由策略。
+3. 实现并对比 `random`、`round_robin`、`prefix_hash`、`least_inflight`、`prefix_load_balance`、`smart_hotspot` 等路由策略。
 4. 构造固定 system prompt、RAG 共享文档、多轮对话、随机问答四类在线请求负载。
 5. 采集 TTFT、E2E latency、P50/P95 延迟、吞吐量、TPOT、Prefix 路由集中率和实例负载分布等指标。
 6. 形成一套可运行、可压测、可复现、可解释的在线推理优化实验平台。
@@ -28,7 +28,7 @@ vLLM 通过 PagedAttention、continuous batching 和 Automatic Prefix Caching �
 
 - `forwarder.py`：基于 FastAPI 的路由转发器，兼容 vLLM 常用 OpenAI 风格接口。
 - 多实例后端配置：默认支持两个 vLLM 实例，端口为 `8000` 和 `8001`。
-- 多种路由策略：随机路由、轮询路由、前缀哈希路由、最小活跃请求数路由、前缀感知负载均衡路由。
+- 多种路由策略：随机路由、轮询路由、前缀哈希路由、最小活跃请求数路由、前缀感知负载均衡路由、智能热点前缀路由。
 - Prefix key 提取：支持显式 `routing.prefix_key`、system prompt、RAG 文档字段、user prompt 和普通 `prompt`。
 - 请求转发：转发前自动移除 `routing`、`rag` 等本地辅助字段，避免影响 vLLM 原生接口。
 - 流式与非流式请求：支持 `/v1/chat/completions` 和 `/v1/completions` 的基础转发。
@@ -70,8 +70,9 @@ Client / Benchmark
 | `prefix_hash` | 对 prefix key 做哈希并固定映射到实例 | 提高同前缀请求落到同实例的概率，增强 Prefix Cache 复用机会 |
 | `least_inflight` | 选择当前活跃请求数最少的实例 | 作为动态负载均衡策略，适合观察排队压力和实例负载分布 |
 | `prefix_load_balance` | 优先使用 prefix hash 命中的实例，若其负载超过阈值则回退到低负载实例 | 在 Prefix Cache 局部性和负载均衡之间做折中 |
+| `smart_hotspot` | 统计 60 秒滑动窗口内各 prefix key 的请求次数，普通前缀走 `prefix_hash`，热点前缀走 `least_inflight` | 自动识别热点前缀，在热点期间打破哈希绑定，冷却后恢复缓存局部性 |
 
-`prefix_hash` 是本项目的核心策略。它能够提升缓存局部性，但如果某个前缀过热，也可能让某个实例承受更多请求。新增的 `prefix_load_balance` 会用 `load_balance_threshold` 控制回退：当 prefix hash 命中的实例比最空闲实例多出超过阈值的活跃请求时，转发器会选择当前更空闲的实例。因此实验不仅关注 TTFT 是否下降，也关注 P95 延迟、失败率和实例负载分布。
+`prefix_hash` 是本项目的核心策略。它能够提升缓存局部性，但如果某个前缀过热，也可能让某个实例承受更多请求。`prefix_load_balance` 会用 `load_balance_threshold` 控制回退：当 prefix hash 命中的实例比最空闲实例多出超过阈值的活跃请求时，转发器会选择当前更空闲的实例。`smart_hotspot` 则按 prefix key 维护内存态滑动窗口计数，默认阈值为每分钟 10 次；未达阈值时保持 `prefix_hash`，达到阈值后临时切到 `least_inflight`，窗口滑动降温后自动恢复。因此实验不仅关注 TTFT 是否下降，也关注 P95 延迟、失败率、热点回退次数和实例负载分布。
 
 ## 测试负载
 
@@ -220,7 +221,7 @@ mkdir -p results
 python tools/benchmark_router.py \
   --base-url http://127.0.0.1:9000 \
   --workload workloads/rag_shared_doc.jsonl \
-  --strategies random round_robin prefix_hash least_inflight prefix_load_balance \
+  --strategies random round_robin prefix_hash least_inflight prefix_load_balance smart_hotspot \
   --concurrency 4 \
   --repeat 1 \
   --output results/rag_benchmark.jsonl
@@ -283,20 +284,20 @@ Forwarder 兼容以下接口：
 
 可以从以下维度扩展实验矩阵：
 
-- 路由策略：`random`、`round_robin`、`prefix_hash`、`least_inflight`、`prefix_load_balance`。
+- 路由策略：`random`、`round_robin`、`prefix_hash`、`least_inflight`、`prefix_load_balance`、`smart_hotspot`。
 - 共享前缀比例：0%、25%、50%、75%、100%。
 - 前缀长度：短前缀、中等前缀、长前缀。
 - 并发负载：1、4、8、16，具体根据 GPU 和模型大小调整。
 - 输出长度：固定 `max_tokens`，避免输出长度差异干扰 TTFT 和 E2E 统计。
 
-预期现象是：在固定 system prompt、RAG 共享文档和多轮对话场景中，`prefix_hash` 更容易降低 TTFT；在随机问答场景中，由于请求之间几乎没有共享前缀，收益可能不明显。若某类前缀过热，`prefix_hash` 可能牺牲部分负载均衡，需要结合 P95 延迟和实例选择比例共同分析；此时可以观察 `least_inflight` 和 `prefix_load_balance` 是否能改善尾延迟和实例负载分布。
+预期现象是：在固定 system prompt、RAG 共享文档和多轮对话场景中，`prefix_hash` 更容易降低 TTFT；在随机问答场景中，由于请求之间几乎没有共享前缀，收益可能不明显。若某类前缀过热，`prefix_hash` 可能牺牲部分负载均衡，需要结合 P95 延迟和实例选择比例共同分析；此时可以观察 `least_inflight`、`prefix_load_balance` 和 `smart_hotspot` 是否能改善尾延迟和实例负载分布。
 
 ## 后续优化方向
 
 1. 增加不同共享前缀比例和不同前缀长度的系统化实验。
 2. 补充可视化脚本，绘制 TTFT、吞吐量、路由集中率和实例负载分布图。
 3. 对接 vLLM metrics，直接记录 Prefix Cache 命中相关指标。
-4. 在 `prefix_load_balance` 基础上继续加入热点前缀检测、虚拟节点或更细粒度的负载阈值回退机制。
+4. 在 `smart_hotspot` 基础上继续加入更细粒度的热点分级、虚拟节点或负载阈值回退机制。
 5. 扩展到更多 vLLM 实例和更大模型，观察策略在真实部署规模下的稳定性。
 
 ## 参考资料

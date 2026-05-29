@@ -9,7 +9,8 @@ import random
 import time
 import uuid
 from collections import Counter, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal, Optional
@@ -34,6 +35,7 @@ RouteStrategy = Literal[
     "prefix_hash",
     "least_inflight",
     "prefix_load_balance",
+    "smart_hotspot",
 ]
 
 ROUTE_STRATEGIES: set[str] = {
@@ -42,6 +44,7 @@ ROUTE_STRATEGIES: set[str] = {
     "prefix_hash",
     "least_inflight",
     "prefix_load_balance",
+    "smart_hotspot",
 }
 
 
@@ -56,6 +59,10 @@ class RoutingConfig(BaseModel):
     route_strategy: RouteStrategy = "prefix_hash"
     prefix_max_chars: int = 2048
     load_balance_threshold: int = Field(default=1, ge=0)
+    hotspot_threshold: int = Field(default=10, ge=1)
+    hotspot_window_sec: float = Field(default=60.0, gt=0)
+    hotspot_cleanup_interval_sec: float = Field(default=60.0, gt=0)
+    hotspot_idle_ttl_sec: float = Field(default=300.0, gt=0)
     request_log_size: int = 2000
 
 
@@ -80,6 +87,122 @@ class RouteDecision(BaseModel):
     backend_inflight_at_decision: int = 0
     least_inflight_at_decision: int = 0
     load_balance_fallback: bool = False
+    hotspot_window_count: int = 0
+    hotspot_threshold: int = 0
+    hotspot: bool = False
+    smart_hotspot_mode: str = ""
+
+
+@dataclass(frozen=True)
+class HotspotState:
+    window_count: int
+    threshold: int
+    is_hotspot: bool
+    cleaned_prefixes: int = 0
+
+
+class SmartHotspotRouter:
+    """Tracks hot prefixes and chooses when to break prefix-hash affinity."""
+
+    EMPTY_PREFIX_KEY = "__empty_prefix__"
+
+    def __init__(
+        self,
+        *,
+        threshold: int = 10,
+        window_sec: float = 60.0,
+        cleanup_interval_sec: float = 60.0,
+        idle_ttl_sec: float = 300.0,
+    ) -> None:
+        self.threshold = max(1, threshold)
+        self.window_sec = max(0.001, window_sec)
+        self.cleanup_interval_sec = max(0.001, cleanup_interval_sec)
+        self.idle_ttl_sec = max(self.window_sec, idle_ttl_sec)
+        self._prefix_requests: dict[str, deque[float]] = {}
+        self._last_seen: dict[str, float] = {}
+        self._lock = asyncio.Lock()
+        self._last_cleanup_at = time.monotonic()
+
+    def _counter_key(self, prefix_key: str) -> str:
+        return prefix_key or self.EMPTY_PREFIX_KEY
+
+    def _prune_window_locked(self, timestamps: deque[float], now: float) -> None:
+        expires_before = now - self.window_sec
+        while timestamps and timestamps[0] < expires_before:
+            timestamps.popleft()
+
+    def _cleanup_locked(self, now: float) -> int:
+        cleaned = 0
+        expires_before = now - self.idle_ttl_sec
+        for prefix_key in list(self._prefix_requests):
+            timestamps = self._prefix_requests[prefix_key]
+            self._prune_window_locked(timestamps, now)
+            last_seen = self._last_seen.get(prefix_key, 0.0)
+            if not timestamps or last_seen < expires_before:
+                self._prefix_requests.pop(prefix_key, None)
+                self._last_seen.pop(prefix_key, None)
+                cleaned += 1
+        self._last_cleanup_at = now
+        return cleaned
+
+    async def record(self, prefix_key: str) -> HotspotState:
+        now = time.monotonic()
+        counter_key = self._counter_key(prefix_key)
+        async with self._lock:
+            timestamps = self._prefix_requests.setdefault(counter_key, deque())
+            timestamps.append(now)
+            self._last_seen[counter_key] = now
+            self._prune_window_locked(timestamps, now)
+            cleaned = 0
+            if now - self._last_cleanup_at >= self.cleanup_interval_sec:
+                cleaned = self._cleanup_locked(now)
+            count = len(timestamps)
+            return HotspotState(
+                window_count=count,
+                threshold=self.threshold,
+                is_hotspot=count >= self.threshold,
+                cleaned_prefixes=cleaned,
+            )
+
+    async def cleanup_expired(self) -> int:
+        now = time.monotonic()
+        async with self._lock:
+            return self._cleanup_locked(now)
+
+    async def cleanup_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.cleanup_interval_sec)
+            await self.cleanup_expired()
+
+    async def stats(self) -> dict[str, Any]:
+        now = time.monotonic()
+        async with self._lock:
+            prefix_rows: list[dict[str, Any]] = []
+            for prefix_key, timestamps in self._prefix_requests.items():
+                self._prune_window_locked(timestamps, now)
+                count = len(timestamps)
+                if count <= 0:
+                    continue
+                prefix_hash = hashlib.sha256(prefix_key.encode("utf-8")).hexdigest()[:8]
+                prefix_rows.append(
+                    {
+                        "prefix_hash": prefix_hash,
+                        "window_count": count,
+                        "hotspot": count >= self.threshold,
+                        "last_seen_age_sec": round(now - self._last_seen.get(prefix_key, now), 3),
+                    }
+                )
+
+            prefix_rows.sort(key=lambda row: row["window_count"], reverse=True)
+            return {
+                "threshold": self.threshold,
+                "window_sec": self.window_sec,
+                "cleanup_interval_sec": self.cleanup_interval_sec,
+                "idle_ttl_sec": self.idle_ttl_sec,
+                "tracked_prefixes": len(self._prefix_requests),
+                "hot_prefixes": sum(1 for row in prefix_rows if row["hotspot"]),
+                "top_prefixes": prefix_rows[:10],
+            }
 
 
 class PrefixRouter:
@@ -104,6 +227,12 @@ class PrefixRouter:
         self.backend_inflight: Counter[str] = Counter()
         self.strategy_counter: Counter[str] = Counter()
         self.prefix_counter: Counter[str] = Counter()
+        self.smart_hotspot_router = SmartHotspotRouter(
+            threshold=config.routing.hotspot_threshold,
+            window_sec=config.routing.hotspot_window_sec,
+            cleanup_interval_sec=config.routing.hotspot_cleanup_interval_sec,
+            idle_ttl_sec=config.routing.hotspot_idle_ttl_sec,
+        )
 
     def _normalize_prefix(self, text: str) -> str:
         normalized = " ".join(text.split())
@@ -195,7 +324,7 @@ class PrefixRouter:
         return candidates[0]
 
     def _select_backend_index_locked(
-        self, strategy: RouteStrategy, prefix_key: str
+        self, strategy: RouteStrategy, prefix_key: str, hotspot_state: Optional[HotspotState] = None
     ) -> tuple[int, int | None, int, bool]:
         backend_count = len(self.backends)
         if strategy == "random":
@@ -212,6 +341,12 @@ class PrefixRouter:
             return self._choose_tiebreak_index(candidates), None, least, False
 
         preferred = self._prefix_hash_backend_index(prefix_key)
+        if strategy == "smart_hotspot":
+            if hotspot_state and hotspot_state.is_hotspot:
+                candidates, least = self._least_inflight_indices()
+                return self._choose_tiebreak_index(candidates), preferred, least, True
+            least = min(self._current_inflight(i) for i in range(backend_count))
+            return preferred, preferred, least, False
         if strategy == "prefix_load_balance":
             candidates, least = self._least_inflight_indices()
             preferred_load = self._current_inflight(preferred)
@@ -227,10 +362,13 @@ class PrefixRouter:
         strategy = self.extract_strategy(payload)
         prefix_key, prefix_source = self.extract_prefix_key(payload)
         prefix_hash = hashlib.sha256((prefix_key or "__empty_prefix__").encode("utf-8")).hexdigest()[:8]
+        hotspot_state: Optional[HotspotState] = None
+        if strategy == "smart_hotspot":
+            hotspot_state = await self.smart_hotspot_router.record(prefix_key)
 
         async with self._selection_lock:
             backend_index, preferred_backend_index, least_inflight, fallback = self._select_backend_index_locked(
-                strategy, prefix_key
+                strategy, prefix_key, hotspot_state
             )
             target = self.backends[backend_index]
             inflight_at_decision = self.backend_inflight[target.name]
@@ -241,6 +379,12 @@ class PrefixRouter:
                 self.prefix_counter[prefix_hash] += 1
             if reserve:
                 self.backend_inflight[target.name] += 1
+
+        smart_hotspot_mode = ""
+        if strategy == "smart_hotspot":
+            smart_hotspot_mode = (
+                "least_inflight" if hotspot_state and hotspot_state.is_hotspot else "prefix_hash"
+            )
 
         return RouteDecision(
             strategy=strategy,
@@ -254,6 +398,10 @@ class PrefixRouter:
             backend_inflight_at_decision=inflight_at_decision,
             least_inflight_at_decision=least_inflight,
             load_balance_fallback=fallback,
+            hotspot_window_count=hotspot_state.window_count if hotspot_state else 0,
+            hotspot_threshold=hotspot_state.threshold if hotspot_state else 0,
+            hotspot=hotspot_state.is_hotspot if hotspot_state else False,
+            smart_hotspot_mode=smart_hotspot_mode,
         )
 
     async def release_backend(self, backend_name: str) -> None:
@@ -267,29 +415,33 @@ class PrefixRouter:
     def mark_failure(self, backend_name: str) -> None:
         self.backend_failures[backend_name] += 1
 
-    def stats(self) -> dict[str, Any]:
+    async def stats(self) -> dict[str, Any]:
         backends: dict[str, Any] = {}
-        selected_total = sum(self.backend_selected.values()) or 1
-        for inst in self.backends:
-            selected = self.backend_selected[inst.name]
-            backends[inst.name] = {
-                "base_url": inst.base_url,
-                "selected": selected,
-                "selected_ratio": round(selected / selected_total, 4),
-                "inflight": self.backend_inflight[inst.name],
-                "successes": self.backend_successes[inst.name],
-                "failures": self.backend_failures[inst.name],
+        async with self._selection_lock:
+            selected_total = sum(self.backend_selected.values()) or 1
+            for inst in self.backends:
+                selected = self.backend_selected[inst.name]
+                backends[inst.name] = {
+                    "base_url": inst.base_url,
+                    "selected": selected,
+                    "selected_ratio": round(selected / selected_total, 4),
+                    "inflight": self.backend_inflight[inst.name],
+                    "successes": self.backend_successes[inst.name],
+                    "failures": self.backend_failures[inst.name],
+                }
+
+            router_stats = {
+                "route_strategy_default": self.config.routing.route_strategy,
+                "load_balance_threshold": self.config.routing.load_balance_threshold,
+                "backend_count": len(self.backends),
+                "strategy_counter": dict(self.strategy_counter),
+                "unique_prefix_hashes": len(self.prefix_counter),
+                "top_prefix_hashes": self.prefix_counter.most_common(10),
+                "backends": backends,
             }
 
-        return {
-            "route_strategy_default": self.config.routing.route_strategy,
-            "load_balance_threshold": self.config.routing.load_balance_threshold,
-            "backend_count": len(self.backends),
-            "strategy_counter": dict(self.strategy_counter),
-            "unique_prefix_hashes": len(self.prefix_counter),
-            "top_prefix_hashes": self.prefix_counter.most_common(10),
-            "backends": backends,
-        }
+        router_stats["smart_hotspot"] = await self.smart_hotspot_router.stats()
+        return router_stats
 
 
 def now_iso() -> str:
@@ -371,9 +523,14 @@ def create_app(config: ForwarderConfig) -> FastAPI:
         app.state.client = client
         app.state.router = router
         app.state.request_logs = deque(maxlen=config.routing.request_log_size)
+        cleanup_task = asyncio.create_task(router.smart_hotspot_router.cleanup_loop())
+        app.state.smart_hotspot_cleanup_task = cleanup_task
         try:
             yield
         finally:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
             await client.aclose()
 
     app = FastAPI(title="vLLM Prefix-Cache-Aware Forwarder", lifespan=lifespan)
@@ -385,7 +542,7 @@ def create_app(config: ForwarderConfig) -> FastAPI:
     @app.get("/router/stats")
     async def router_stats() -> dict[str, Any]:
         return {
-            "router": app.state.router.stats(),
+            "router": await app.state.router.stats(),
             "request_logs_count": len(app.state.request_logs),
         }
 
@@ -469,6 +626,10 @@ def create_app(config: ForwarderConfig) -> FastAPI:
                     "backend_inflight_at_decision": decision.backend_inflight_at_decision,
                     "least_inflight_at_decision": decision.least_inflight_at_decision,
                     "load_balance_fallback": decision.load_balance_fallback,
+                    "hotspot": decision.hotspot,
+                    "hotspot_window_count": decision.hotspot_window_count,
+                    "hotspot_threshold": decision.hotspot_threshold,
+                    "smart_hotspot_mode": decision.smart_hotspot_mode,
                     "final_backend_index": final_backend_index,
                     "final_target_backend": final_target_backend,
                     "started_at": started_at,
